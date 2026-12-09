@@ -91,6 +91,20 @@ curl -H "Authorization: Bearer TOKEN" http://127.0.0.1:3000/v1/amcs
 
 An admin creates further accounts with `POST /v1/admin/users` (`{"email","password","role"}`). Wrong email, wrong password and a refused role all return the same `401`, and repeated failures from one address return `429`. Tokens still expire after one hour; log in again for a new one.
 
+### Try the deployed API (about 2 minutes)
+
+Use this when someone has given you a server address (`SERVER`, for example `http://your-server-address`) and a read-only login.
+
+1. **Log in.** Send a `POST` to `SERVER/v1/auth/login` with the JSON body `{"email":"YOUR_EMAIL","password":"YOUR_PASSWORD","role":"user"}`. The reply contains a `token` that is valid for one hour. Log in again when it expires.
+2. **Call the API.** Send the token in the header `Authorization: Bearer TOKEN`, for example `GET SERVER/v1/amcs` or `GET SERVER/v1/schemes/search?q=axis`. A browser address bar cannot add that header, so use Postman or curl.
+3. **With curl:**
+   ```sh
+   curl -X POST -H "Content-Type: application/json" -d '{"email":"YOUR_EMAIL","password":"YOUR_PASSWORD","role":"user"}' SERVER/v1/auth/login
+   curl -H "Authorization: Bearer TOKEN" "SERVER/v1/schemes/search?q=axis"
+   ```
+4. **With Postman.** Import [`docs/postman/mf-document-registry.postman_collection.json`](docs/postman/mf-document-registry.postman_collection.json) and its [environment file](docs/postman/mf-document-registry.postman_environment.json). Set `baseUrl` to the server address, `userEmail` and `userPassword` to your login, and `deployment` to `production`. Run **Login as user** in folder 0, then the **Read API** folder. The token is saved for you.
+5. **What to expect.** Every route except login returns `401` without a token. A user token is read-only: admin routes return `403`. Every route is listed in the [route reference](docs/api-route-reference.md).
+
 The commands use `curl.exe` on Windows PowerShell. Use `curl` in a Unix shell. Copy the token from the first response and substitute it for `READ_TOKEN`.
 
 ```sh
