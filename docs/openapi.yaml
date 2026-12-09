@@ -1,0 +1,2010 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "MF Scheme Document Registry",
+    "version": "1.1.0",
+    "x-worker-architecture": {
+      "backend": "PostgreSQL",
+      "rationale": "PostgreSQL keeps durable job state, deduplication and coordination together for this single-job worker. Redis provides a short-lived shared search cache. Cache downtime falls back to the process cache and PostgreSQL.",
+      "operationalBehavior": "Admin triggers enqueue work. Job runs and metrics expose status, attempts, duration and outcomes. Client reads serve stored registry data independently of upstream availability."
+    },
+    "description": "Search mutual-fund schemes and read the official document links stored by the scheduled worker.\n\n**Authentication.** Every `/v1` route needs `Authorization: Bearer <key>`. Keys come from `POST /v1/admin/clients` (README) and are shown once. Read keys use the read routes; admin keys also use `/v1/admin/*`.\n\n**Trying it here.** In local development `POST /v1/auth/demo-token` returns a one-hour read token (paste it into Authorize without the word Bearer). On a deployed server that route does not exist; use a key from the admin API. This documentation page is served only in development or when the server sets `ENABLE_DOCS=true`.\n\n**Reading.** Start with `GET /v1/schemes/search`, then open a scheme or its document history. `GET /v1/plans/lookup` resolves an ISIN or AMFI code, `GET /v1/amcs` lists AMCs with their latest factsheets, `GET /v1/documents` browses every stored version, `GET /v1/changes` supports incremental sync and `GET /v1/status` shows whether each ingestion job is fresh. Links the publisher forbids us to fetch carry `linkOnly: true` and stay `UNVERIFIED`. Broken links have `url: null`.\n\n**Limits.** Each client has a per-minute quota (`429` with `Retry-After`). Repeated failed authentication from one address is also limited (`429`). Admin writes that wait too long behind an ingestion run return `503` with `Retry-After`. Any control character (NUL) in a request returns `400`.\n\n**Admin.** Job triggers enqueue background work and return `202` (or `200` with the existing run when an identical job is already queued); inspect job runs for the outcome. The admin API can add AMCs and schemes, record aliases, merge duplicates, change a client's scope or rate limit, and rotate or revoke keys."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "responses": {
+      "Problem": {
+        "description": "Request failed",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "type",
+                "status",
+                "title"
+              ],
+              "properties": {
+                "type": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "integer"
+                },
+                "title": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "Client or authentication rate limit exceeded",
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Seconds to wait"
+          }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/responses/Problem/content/application~1problem+json/schema"
+            }
+          }
+        }
+      },
+      "Busy": {
+        "description": "The registry is busy with an ingestion run; retry shortly",
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "integer"
+            }
+          }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/responses/Problem/content/application~1problem+json/schema"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "AmcCreate": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 200
+          },
+          "sourceKey": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 100,
+            "description": "Defaults to a key derived from the name."
+          }
+        }
+      },
+      "AmcAlias": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 200,
+            "description": "A former or alternate AMC name."
+          }
+        }
+      },
+      "MergeRequest": {
+        "type": "object",
+        "required": [
+          "intoId"
+        ],
+        "properties": {
+          "intoId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The record that survives."
+          }
+        }
+      },
+      "SchemeCreate": {
+        "type": "object",
+        "required": [
+          "amcId",
+          "name",
+          "evidenceUrl"
+        ],
+        "properties": {
+          "amcId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 300
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 140
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "DRAFT_FILED",
+              "NFO_OPEN",
+              "ACTIVE",
+              "INACTIVE"
+            ],
+            "default": "INACTIVE"
+          },
+          "evidenceUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "HTTPS link to the official evidence for this change."
+          },
+          "aliases": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 300
+            }
+          },
+          "nfoOpen": {
+            "type": "string",
+            "format": "date"
+          },
+          "nfoClose": {
+            "type": "string",
+            "format": "date"
+          }
+        }
+      },
+      "SchemePatch": {
+        "type": "object",
+        "required": [
+          "evidenceUrl"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 300,
+            "description": "The previous name is kept as an alias."
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 140
+          },
+          "evidenceUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "HTTPS link to the official evidence for this change."
+          }
+        },
+        "description": "At least one of name or category is required."
+      },
+      "ClientPatch": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "read",
+              "admin"
+            ]
+          },
+          "rateLimit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000
+          }
+        },
+        "description": "At least one field is required. You cannot remove your own admin scope."
+      }
+    }
+  },
+  "paths": {
+    "/v1/auth/demo-token": {
+      "post": {
+        "summary": "Create a one-hour read token for local Swagger testing",
+        "description": "Available in the local Docker Compose setup. Copy the returned token into Swagger's Authorize dialog.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              },
+              "example": {}
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Read-only bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "token",
+                    "expiresAt"
+                  ],
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    },
+                    "expiresAt": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "JSON content type required"
+          }
+        },
+        "tags": [
+          "Service"
+        ],
+        "operationId": "postAuthDemoToken"
+      }
+    },
+    "/healthz": {
+      "get": {
+        "summary": "Process health",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [],
+        "tags": [
+          "Service"
+        ],
+        "operationId": "getHealthz"
+      }
+    },
+    "/readyz": {
+      "get": {
+        "summary": "Database readiness",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [],
+        "tags": [
+          "Service"
+        ],
+        "operationId": "getReadyz"
+      }
+    },
+    "/v1/schemes/search": {
+      "get": {
+        "summary": "Search current names and aliases",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 120
+            }
+          },
+          {
+            "name": "amc",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "DRAFT_FILED",
+                "WITHDRAWN",
+                "NFO_OPEN",
+                "NFO_CLOSED",
+                "ACTIVE",
+                "INACTIVE",
+                "MERGED",
+                "WOUND_UP",
+                "MATURED"
+              ]
+            }
+          },
+          {
+            "name": "docType",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "SID",
+                "KIM",
+                "SAI",
+                "FACTSHEET",
+                "ADDENDUM"
+              ]
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "description": "Name and alias search ranked by similarity, with a small preference for ACTIVE schemes. `page` is capped at 200. Abbreviations such as `pru` are expanded. A NUL character returns 400.",
+        "tags": [
+          "Registry reads"
+        ],
+        "operationId": "getSchemesSearch"
+      }
+    },
+    "/v1/schemes/{id}": {
+      "get": {
+        "summary": "Read a scheme and its current documents",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Registry reads"
+        ],
+        "operationId": "getSchemesById"
+      }
+    },
+    "/v1/schemes/{id}/documents": {
+      "get": {
+        "summary": "Read paginated document version history",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "SID",
+                "KIM",
+                "SAI",
+                "FACTSHEET",
+                "ADDENDUM"
+              ]
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Registry reads"
+        ],
+        "operationId": "getSchemesByIdDocuments"
+      }
+    },
+    "/v1/documents": {
+      "get": {
+        "summary": "Browse document versions across the registry",
+        "description": "Returns the stored versions newest first, with AMC, document type, draft status and official link. Leave filters empty for all document types and AMCs. Use the scheme history endpoint for documents linked to one scheme.",
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "SID",
+                "KIM",
+                "SAI",
+                "FACTSHEET",
+                "ADDENDUM"
+              ]
+            }
+          },
+          {
+            "name": "amc",
+            "in": "query",
+            "description": "AMC ID returned by GET /v1/amcs.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "draft",
+            "in": "query",
+            "description": "Set true for drafts or false for final documents. Omit to include both.",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000,
+              "default": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Document versions. Request the next page when hasMore is true.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "page",
+                    "hasMore"
+                  ],
+                  "properties": {
+                    "page": {
+                      "type": "integer"
+                    },
+                    "hasMore": {
+                      "type": "boolean"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "format": "uuid",
+                            "description": "Stored version ID."
+                          },
+                          "documentId": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "amcId": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "amcName": {
+                            "type": "string"
+                          },
+                          "type": {
+                            "type": "string",
+                            "enum": [
+                              "SID",
+                              "KIM",
+                              "SAI",
+                              "FACTSHEET",
+                              "ADDENDUM"
+                            ]
+                          },
+                          "draft": {
+                            "type": "boolean"
+                          },
+                          "title": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "baseId": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "uuid"
+                          },
+                          "period": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "variant": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "source": {
+                            "type": "string"
+                          },
+                          "url": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "uri",
+                            "description": "Official PDF link. Null for a broken link."
+                          },
+                          "health": {
+                            "type": "string"
+                          },
+                          "firstSeenAt": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "lastVerifiedAt": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "documentDate": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "effectiveDate": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "contentHash": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Registry reads"
+        ],
+        "operationId": "getDocuments"
+      }
+    },
+    "/v1/amcs": {
+      "get": {
+        "summary": "List AMCs with SAI and latest factsheet editions",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Registry reads"
+        ],
+        "operationId": "getAmcs"
+      }
+    },
+    "/v1/changes": {
+      "get": {
+        "summary": "Read incremental changes",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{1,18}$"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Registry reads"
+        ],
+        "operationId": "getChanges"
+      }
+    },
+    "/v1/admin/jobs/{name}/run": {
+      "post": {
+        "summary": "Manually queue a scraper or maintenance job",
+        "description": "Requires admin scope and an empty body. The response contains the run ID; inspect GET /v1/admin/job-runs for the outcome. Source and link-health jobs can contact publishers. The lifecycle job runs locally. AMFI returns 409 when ENABLE_AMFI is disabled. Repeating the request while an identical run is waiting returns that run with 200.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "amfi-master",
+                "sebi-drafts",
+                "ppfas-factsheets",
+                "360-factsheets",
+                "ppfas-offers",
+                "link-health",
+                "link-health-weekly",
+                "lifecycle",
+                "ppfas-addenda"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "An identical job queued in the last ten minutes already exists; it is returned instead of queuing another",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: jobs"
+        ],
+        "operationId": "postAdminJobsByNameRun"
+      }
+    },
+    "/v1/admin/job-runs": {
+      "get": {
+        "summary": "List recent job runs",
+        "description": "Requires admin scope.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000,
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response: { items, page, hasMore }",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: jobs"
+        ],
+        "operationId": "getAdminJobRuns"
+      }
+    },
+    "/v1/admin/reviews": {
+      "get": {
+        "summary": "List unresolved review items",
+        "description": "Requires admin scope.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000,
+              "default": 1
+            }
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 80
+            },
+            "description": "Only reviews raised for this reason, for example segregated_parent_required."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response: { items, page, hasMore }",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: reviews"
+        ],
+        "operationId": "getAdminReviews"
+      }
+    },
+    "/v1/admin/reviews/{id}": {
+      "post": {
+        "summary": "Dismiss a review or attach an existing document to a verified scheme",
+        "description": "Requires admin scope.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "decision": {
+                    "type": "string",
+                    "enum": [
+                      "dismiss",
+                      "link"
+                    ]
+                  },
+                  "documentId": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "schemeId": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "evidenceUrl": {
+                    "type": "string",
+                    "format": "uri"
+                  }
+                },
+                "required": [
+                  "decision"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Resolved"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: reviews"
+        ],
+        "operationId": "postAdminReviewsById"
+      }
+    },
+    "/v1/admin/schemes/{id}/lifecycle": {
+      "post": {
+        "summary": "Apply a lifecycle event or record dates with evidence",
+        "description": "Requires admin scope. Supply evidence for a status transition, or omit evidence and send date fields for a dates-only update. The scheme must be in an eligible starting state. A merger requires a distinct successor. The Postman collection has separate disposable examples for each transition.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "evidence": {
+                    "type": "string",
+                    "enum": [
+                      "confirmed_withdrawal",
+                      "nfo_open_date_reached",
+                      "nfo_close_date_passed",
+                      "recent_nav",
+                      "confirmed_merger",
+                      "trustee_wind_up_notice",
+                      "confirmed_maturity_date_reached"
+                    ]
+                  },
+                  "effective": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "evidenceUrl": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "successorId": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "nfoOpen": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "nfoClose": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "maturity": {
+                    "type": "string",
+                    "format": "date"
+                  }
+                },
+                "required": [
+                  "effective",
+                  "evidenceUrl"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: documents and lifecycle"
+        ],
+        "operationId": "postAdminSchemesByIdLifecycle"
+      }
+    },
+    "/v1/admin/clients": {
+      "post": {
+        "summary": "Create a client and issue its initial key",
+        "description": "Requires admin scope.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "scope": {
+                    "type": "string",
+                    "enum": [
+                      "read",
+                      "admin"
+                    ]
+                  },
+                  "rateLimit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100000
+                  }
+                },
+                "required": [
+                  "name",
+                  "scope"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: clients and keys"
+        ],
+        "operationId": "postAdminClients"
+      },
+      "get": {
+        "summary": "List clients and their keys",
+        "description": "Requires admin scope. Returns key ids, prefixes and expiry or revocation times, never key hashes; use it to find the id needed to rotate or revoke a key.",
+        "responses": {
+          "200": {
+            "description": "{ items: [{ id, name, scope, rateLimit, keys: [{ id, prefix, expiresAt, revokedAt }] }] }",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: clients and keys"
+        ],
+        "operationId": "getAdminClients"
+      }
+    },
+    "/v1/admin/keys/{id}/{action}": {
+      "post": {
+        "summary": "Rotate or revoke a key",
+        "description": "Requires admin scope.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "action",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "rotate",
+                "revoke"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: clients and keys"
+        ],
+        "operationId": "postAdminKeysByIdByAction"
+      }
+    },
+    "/v1/admin/documents": {
+      "post": {
+        "summary": "Record a verified official link or combined document",
+        "description": "Requires admin scope. Links are recorded with evidence and can resolve an open review.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "amcId",
+                  "type",
+                  "url",
+                  "evidenceUrl"
+                ],
+                "properties": {
+                  "amcId": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "SID",
+                      "KIM",
+                      "SAI",
+                      "FACTSHEET",
+                      "ADDENDUM"
+                    ]
+                  },
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "evidenceUrl": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "schemeIds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  },
+                  "baseId": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "date": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "effectiveDate": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "period": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "variant": {
+                    "type": "string"
+                  },
+                  "draft": {
+                    "type": "boolean"
+                  },
+                  "reviewId": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "title": {
+                    "type": "string",
+                    "maxLength": 300
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Document recorded"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: documents and lifecycle"
+        ],
+        "operationId": "postAdminDocuments"
+      }
+    },
+    "/v1/admin/job-metrics": {
+      "get": {
+        "summary": "Show seven-day job counts, failures, duration and latest success",
+        "description": "Requires admin scope.",
+        "responses": {
+          "200": {
+            "description": "Job statistics"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: jobs"
+        ],
+        "operationId": "getAdminJobMetrics"
+      }
+    },
+    "/v1/plans/lookup": {
+      "get": {
+        "summary": "Resolve an ISIN or AMFI code to its plan and scheme",
+        "description": "Provide exactly one of `isin` or `amfiCode`. Returns the plan (type, option, active flag, last NAV date) and its scheme.",
+        "parameters": [
+          {
+            "name": "isin",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z]{2}[A-Za-z0-9]{10}$"
+            },
+            "example": "INF209K01165"
+          },
+          {
+            "name": "amfiCode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{1,12}$"
+            },
+            "example": "100033"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No plan has that identifier",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/responses/Problem/content/application~1problem+json/schema"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Registry reads"
+        ],
+        "operationId": "getPlansLookup"
+      }
+    },
+    "/v1/categories": {
+      "get": {
+        "summary": "List the exact category strings accepted by the search filter",
+        "responses": {
+          "200": {
+            "description": "{ items: [{ category, schemes }] }",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Registry reads"
+        ],
+        "operationId": "getCategories"
+      }
+    },
+    "/v1/status": {
+      "get": {
+        "summary": "Show whether each ingestion job has succeeded recently",
+        "description": "For every tracked job: last success, last finish, the freshness window in hours and a `stale` flag. Use it to tell stored data from data that stopped updating.",
+        "responses": {
+          "200": {
+            "description": "{ generatedAt, jobs: [{ job, lastSuccessAt, lastFinishedAt, maxAgeHours, stale }] }",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Registry reads"
+        ],
+        "operationId": "getStatus"
+      }
+    },
+    "/v1/admin/amcs": {
+      "post": {
+        "summary": "Add an AMC",
+        "description": "Requires admin scope. Lets drafts and schemes of a new fund house match without database access.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AmcCreate"
+              },
+              "example": {
+                "name": "Example Mutual Fund"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The new AMC",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "An AMC with this key exists",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/responses/Problem/content/application~1problem+json/schema"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: catalogue"
+        ],
+        "operationId": "postAdminAmcs"
+      }
+    },
+    "/v1/admin/amcs/{id}/aliases": {
+      "post": {
+        "summary": "Record a former or alternate AMC name",
+        "description": "Requires admin scope. The AMFI sync and draft matching then resolve that name to this AMC. Returns 409 when the name already identifies a different AMC (merge them instead).",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "AMC id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AmcAlias"
+              },
+              "example": {
+                "name": "Former Fund House Mutual Fund"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The alias",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: catalogue"
+        ],
+        "operationId": "postAdminAmcsByIdAliases"
+      }
+    },
+    "/v1/admin/amcs/{id}/merge": {
+      "post": {
+        "summary": "Merge a duplicate or rebranded AMC into another",
+        "description": "Requires admin scope. Schemes, documents and aliases move to the surviving AMC; the retired name and key stay as aliases.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "The AMC to retire"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MergeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "{ movedSchemes, movedDocuments, amcId }",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: catalogue"
+        ],
+        "operationId": "postAdminAmcsByIdMerge"
+      }
+    },
+    "/v1/admin/schemes": {
+      "post": {
+        "summary": "Create a scheme",
+        "description": "Requires admin scope. Use when a scheme is not available through the AMFI sync. NFO dates are recorded with the evidence so the lifecycle job can act on them. Returns 409 when the name or an alias already exists for the AMC.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SchemeCreate"
+              },
+              "example": {
+                "amcId": "<amc uuid>",
+                "name": "Example Flexi Cap Fund",
+                "category": "Equity Scheme - Flexi Cap Fund",
+                "status": "INACTIVE",
+                "evidenceUrl": "https://www.sebi.gov.in/example",
+                "aliases": []
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The new scheme",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: catalogue"
+        ],
+        "operationId": "postAdminSchemes"
+      }
+    },
+    "/v1/admin/schemes/{id}": {
+      "patch": {
+        "summary": "Rename a scheme or change its category",
+        "description": "Requires admin scope. A rename keeps the old name as an alias and a category change is recorded in the attribute history.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Scheme id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SchemePatch"
+              },
+              "example": {
+                "name": "Example Flexi Cap Fund (renamed)",
+                "evidenceUrl": "https://www.sebi.gov.in/example"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The scheme",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: catalogue"
+        ],
+        "operationId": "patchAdminSchemesById"
+      }
+    },
+    "/v1/admin/schemes/{id}/merge": {
+      "post": {
+        "summary": "Fold a duplicate scheme into another scheme of the same AMC",
+        "description": "Requires admin scope. Plans, document links, history, aliases and succession links move to the surviving scheme.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "The duplicate scheme to remove"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MergeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "{ schemeId }",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "description": "Same scheme, or the schemes belong to different AMCs",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/responses/Problem/content/application~1problem+json/schema"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: catalogue"
+        ],
+        "operationId": "postAdminSchemesByIdMerge"
+      }
+    },
+    "/v1/admin/clients/{id}": {
+      "patch": {
+        "summary": "Change a client's scope or rate limit",
+        "description": "Requires admin scope. You cannot remove your own admin scope (409).",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Client id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClientPatch"
+              },
+              "example": {
+                "rateLimit": 1200
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "tags": [
+          "Admin: clients and keys"
+        ],
+        "operationId": "patchAdminClientsById"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "Service"
+    },
+    {
+      "name": "Registry reads"
+    },
+    {
+      "name": "Admin: jobs"
+    },
+    {
+      "name": "Admin: reviews"
+    },
+    {
+      "name": "Admin: catalogue"
+    },
+    {
+      "name": "Admin: documents and lifecycle"
+    },
+    {
+      "name": "Admin: clients and keys"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+# TLS-terminating reverse proxy for a real deployment. DOMAIN must resolve to this host (ports 80 and 443 open).
+{$DOMAIN} {
+	encode gzip
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy api:3000 {
+		health_uri /readyz
+		health_interval 5s
+	}
+}

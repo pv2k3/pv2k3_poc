@@ -1,0 +1,7 @@
+# Publish the API directly on one public port (plain HTTP, no proxy, no domain).
+#   PUBLIC_PORT=80 docker compose -f compose.yaml -f compose.prod.yaml -f compose.gcp.yaml -f compose.ip.yaml up -d --build --wait
+# Traffic is NOT encrypted: restrict the firewall to trusted source addresses, or put TLS in front (compose.proxy.yaml).
+services:
+  api:
+    ports: !override
+      - "${PUBLIC_PORT:-80}:3000"

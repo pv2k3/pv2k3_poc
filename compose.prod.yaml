@@ -1,0 +1,16 @@
+# Production overlay: use an external PostgreSQL (TLS, direct connection) instead of the bundled dev database.
+#   docker compose -f compose.yaml -f compose.prod.yaml -f compose.proxy.yaml up -d --build --wait
+# Requires DATABASE_URL, API_KEY_SECRET, SCRAPER_CONTACT, DOMAIN in the environment or an .env file.
+services:
+  db:
+    profiles: ["local-db"]          # the bundled dev database is not started
+  setup:
+    depends_on: !reset {}
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL to the external PostgreSQL}
+  api:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL to the external PostgreSQL}
+  worker:
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL to the external PostgreSQL}

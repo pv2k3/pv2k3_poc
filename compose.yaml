@@ -1,0 +1,104 @@
+services:
+  test-db:
+    profiles: [test]
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: registry
+      POSTGRES_PASSWORD: fixture_only
+      POSTGRES_DB: registry_integration
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U registry -d registry_integration"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  test:
+    profiles: [test]
+    build: .
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgresql://registry:fixture_only@test-db:5432/registry_integration
+      API_KEY_SECRET: test-suite-secret-never-used-outside-integration-tests
+    volumes:
+      - ./tests:/app/tests:ro
+    depends_on:
+      test-db:
+        condition: service_healthy
+    command: ["sh", "-c", "npm run db:validate && ./node_modules/.bin/prisma migrate deploy && npm test && npm run test:integration"]
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: registry
+      POSTGRES_PASSWORD: registry_dev_only
+      POSTGRES_DB: registry
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "registry", "-d", "registry"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - registry_data:/var/lib/postgresql/data
+  setup:
+    build: .
+    environment: &environment
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: postgresql://registry:registry_dev_only@db:5432/registry
+      API_KEY_SECRET: ${API_KEY_SECRET:-local-development-only-key-secret-change-me}
+      SCRAPER_CONTACT: ${SCRAPER_CONTACT:-}
+      ENABLE_AMFI: ${ENABLE_AMFI:-false}
+      JOB_SCHEDULE: ${JOB_SCHEDULE:-}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      TRUST_PROXY: ${TRUST_PROXY:-}
+      AMFI_ALLOW_SHRINK: ${AMFI_ALLOW_SHRINK:-false}
+    command: ["npm", "run", "setup"]
+    depends_on:
+      db:
+        condition: service_healthy
+  api:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      <<: *environment
+      # Local demo only: the swagger/demo-token routes also require APP_ENV=development.
+      ENABLE_SWAGGER_AUTH: ${ENABLE_SWAGGER_AUTH:-true}
+      # Documentation pages (/swagger/, /openapi.json) in any environment; they never include the demo token.
+      ENABLE_DOCS: ${ENABLE_DOCS:-false}
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/readyz',{signal:AbortSignal.timeout(2000)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    command: ["node", "src/server.ts"]
+  worker:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+    environment: *environment
+    healthcheck:
+      # The scheduler loop touches this file; a wedged or dead loop lets it go stale.
+      test: ["CMD", "node", "-e", "const s=require('fs').statSync('/tmp/worker-alive');process.exit(Date.now()-s.mtimeMs<120000?0:1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    command: ["node", "src/jobs/scheduler.ts"]
+volumes:
+  registry_data:

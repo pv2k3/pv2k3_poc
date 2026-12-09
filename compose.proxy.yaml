@@ -1,0 +1,24 @@
+# Production-style overlay: docker compose -f compose.yaml -f compose.proxy.yaml up -d --wait
+# Requires DOMAIN, APP_ENV=production and the production settings from the README.
+services:
+  api:
+    ports: !reset []
+    environment:
+      TRUST_PROXY: "1"
+      ENABLE_SWAGGER_AUTH: "false"
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN to the public host name}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  caddy_data:

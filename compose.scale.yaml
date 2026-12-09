@@ -1,0 +1,21 @@
+services:
+  api:
+    ports: !reset []
+    cpus: 1.0
+    environment:
+      DATABASE_URL: postgresql://registry:registry_dev_only@db:5432/registry?connection_limit=5
+  proxy:
+    image: haproxy:3.0-alpine
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PORT:-3000}:3000"
+    volumes:
+      - ./docker/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/readyz"]
+      interval: 3s
+      timeout: 2s
+      retries: 15

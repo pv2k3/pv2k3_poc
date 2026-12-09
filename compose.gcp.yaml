@@ -1,0 +1,23 @@
+# NODE_EXTRA_CA_CERTS makes Node (pg pool) trust every certificate in the file; SSL_CERT_FILE does the same for Prisma's
+# OpenSSL engines, because Prisma's own sslcert option only loads the first certificate of a bundle.
+# GCP overlay: trust the Cloud SQL server CA certificate (./certs/server-ca.pem) and pin the database's certificate
+# name to its private IP, so no Cloud DNS is needed. Use together with compose.prod.yaml:
+#   docker compose -f compose.yaml -f compose.prod.yaml -f compose.gcp.yaml -f compose.ip.yaml up -d --build --wait
+# Required in .env: DATABASE_URL (ending ...?sslmode=require&sslaccept=strict&sslcert=/certs/server-ca.pem),
+# DB_HOST (the host name in that URL), DB_HOST_ALT (same name with/without the trailing dot) and DB_HOST_IP (private IP).
+# DB_HOST is the name exactly as the certificate spells it (Cloud SQL's ends with a dot); DB_HOST_ALT is the same name
+# in the other form, so the container resolves it whichever way a client writes it.
+x-db-hosts: &db-hosts ["${DB_HOST:-db.invalid}:${DB_HOST_IP:-127.0.0.1}", "${DB_HOST_ALT:-alt.invalid}:${DB_HOST_IP:-127.0.0.1}"]
+services:
+  setup:
+    volumes: ["./certs:/certs:ro"]
+    environment: { NODE_EXTRA_CA_CERTS: /certs/server-ca.pem, SSL_CERT_FILE: /certs/server-ca.pem }
+    extra_hosts: *db-hosts
+  api:
+    volumes: ["./certs:/certs:ro"]
+    environment: { NODE_EXTRA_CA_CERTS: /certs/server-ca.pem, SSL_CERT_FILE: /certs/server-ca.pem }
+    extra_hosts: *db-hosts
+  worker:
+    volumes: ["./certs:/certs:ro"]
+    environment: { NODE_EXTRA_CA_CERTS: /certs/server-ca.pem, SSL_CERT_FILE: /certs/server-ca.pem }
+    extra_hosts: *db-hosts

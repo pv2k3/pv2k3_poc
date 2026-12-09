@@ -1,0 +1,5 @@
+Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Plan;Option;Net Asset Value;Date
+119436;INF209K01VH8;-;Aditya Birla Sun Life Large & Mid Cap Fund;Direct Plan;GROWTH;1094.76;03-Dec-2026
+100033;INF209K01165;-;Aditya Birla Sun Life Large & Mid Cap Fund;Regular Plan;GROWTH;973.89;03-Dec-2026
+119433;INF209K01VG0;INF209K01VI6;Aditya Birla Sun Life Large & Mid Cap Fund;Direct Plan;IDCW;204.89;03-Dec-2026
+100034;INF209K01157;INF209K01CE5;Aditya Birla Sun Life Large & Mid Cap Fund;Regular Plan;IDCW;131.91;03-Dec-2026

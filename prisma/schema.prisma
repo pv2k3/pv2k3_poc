@@ -1,0 +1,295 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum SchemeStatus {
+  DRAFT_FILED
+  WITHDRAWN
+  NFO_OPEN
+  NFO_CLOSED
+  ACTIVE
+  INACTIVE
+  MERGED
+  WOUND_UP
+  MATURED
+}
+
+enum ProductClass {
+  MUTUAL_FUND
+  SIF
+}
+
+enum DocumentType {
+  SID
+  KIM
+  SAI
+  FACTSHEET
+  ADDENDUM
+}
+
+enum DocumentSource {
+  SEBI
+  AMFI
+  AMC
+}
+
+enum LinkHealth {
+  UNVERIFIED
+  OK
+  MOVED
+  SUSPECT
+  BROKEN
+}
+
+model Amc {
+  id        String     @id @default(uuid()) @db.Uuid
+  name      String
+  sourceKey String     @unique
+  aliases   AmcAlias[]
+  schemes   Scheme[]
+  documents Document[]
+}
+
+model AmcAlias {
+  amcId String @db.Uuid
+  name  String
+  amc   Amc    @relation(fields: [amcId], references: [id])
+
+  @@id([amcId, name])
+}
+
+model Scheme {
+  id            String          @id @default(uuid()) @db.Uuid
+  amcId         String          @db.Uuid
+  amc           Amc             @relation(fields: [amcId], references: [id])
+  name          String
+  category      String?
+  productClass  ProductClass    @default(MUTUAL_FUND)
+  status        SchemeStatus
+  nfoOpen       DateTime?       @db.Date
+  nfoClose      DateTime?       @db.Date
+  maturity      DateTime?       @db.Date
+  successorId   String?         @db.Uuid
+  successor     Scheme?         @relation("Succession", fields: [successorId], references: [id])
+  predecessors  Scheme[]        @relation("Succession")
+  parentId      String?         @db.Uuid
+  parent        Scheme?         @relation("Segregation", fields: [parentId], references: [id])
+  children      Scheme[]        @relation("Segregation")
+  aliases       SchemeAlias[]
+  statusHistory StatusHistory[]
+  attributeHistory AttributeHistory[]
+  plans         Plan[]
+  documents     DocumentScheme[]
+  updatedAt     DateTime        @updatedAt
+
+  @@index([amcId, status])
+  @@index([category])
+  @@index([successorId])
+  @@index([parentId])
+}
+
+model SchemeAlias {
+  schemeId String @db.Uuid
+  name     String
+  evidence String?
+  scheme   Scheme @relation(fields: [schemeId], references: [id])
+
+  @@id([schemeId, name])
+}
+
+model Plan {
+  id          String               @id @default(uuid()) @db.Uuid
+  schemeId    String               @db.Uuid
+  scheme      Scheme               @relation(fields: [schemeId], references: [id])
+  name        String
+  planType    String?
+  option      String?
+  lastNavDate DateTime?            @db.Date
+  active      Boolean              @default(true)
+  identifiers ExternalIdentifier[]
+
+  @@index([schemeId])
+}
+
+model ExternalIdentifier {
+  system String
+  value  String
+  planId String @db.Uuid
+  plan   Plan   @relation(fields: [planId], references: [id])
+
+  @@id([system, value])
+  @@index([planId])
+}
+
+model StatusHistory {
+  id          String        @id @default(uuid()) @db.Uuid
+  schemeId    String        @db.Uuid
+  scheme      Scheme        @relation(fields: [schemeId], references: [id])
+  previous    SchemeStatus?
+  current     SchemeStatus
+  evidenceUrl String
+  effectiveOn DateTime      @db.Date
+  recordedAt  DateTime      @default(now())
+
+  @@index([schemeId, effectiveOn])
+}
+
+model AttributeHistory {
+  id          String   @id @default(uuid()) @db.Uuid
+  schemeId    String   @db.Uuid
+  scheme      Scheme   @relation(fields: [schemeId], references: [id])
+  field       String
+  previous    String?
+  current     String?
+  evidenceUrl String
+  effectiveOn DateTime @db.Date
+  recordedAt  DateTime @default(now())
+
+  @@index([schemeId, effectiveOn])
+}
+
+model Document {
+  id           String            @id @default(uuid()) @db.Uuid
+  title        String?
+  naturalKey   String            @unique
+  amcId        String            @db.Uuid
+  amc          Amc               @relation(fields: [amcId], references: [id])
+  type         DocumentType
+  draft        Boolean           @default(false)
+  period       DateTime?         @db.Date
+  variant      String?
+  baseId       String?           @db.Uuid
+  base         Document?         @relation("Addenda", fields: [baseId], references: [id])
+  addenda      Document[]        @relation("Addenda")
+  versions     DocumentVersion[]
+  schemes      DocumentScheme[]
+
+  @@index([amcId, type, period])
+  @@index([baseId])
+}
+
+model SourcePage {
+  id        String            @id @default(uuid()) @db.Uuid
+  url       String
+  hash      String
+  body      Bytes
+  fetchedAt DateTime          @default(now())
+  versions  DocumentVersion[]
+
+  @@unique([url, hash])
+}
+
+model DocumentVersion {
+  id             String         @id @default(uuid()) @db.Uuid
+  documentId     String         @db.Uuid
+  document       Document       @relation(fields: [documentId], references: [id])
+  source         DocumentSource
+  url            String
+  resolvedUrl    String?
+  failureCount   Int            @default(0)
+  revisionKey    String
+  contentHash    String?
+  documentDate   DateTime?      @db.Date
+  effectiveDate  DateTime?      @db.Date
+  firstSeenAt    DateTime       @default(now())
+  lastVerifiedAt DateTime?
+  lastCheckedAt  DateTime?
+  lastHashedAt   DateTime?
+  lastObservedAt DateTime       @default(now())
+  etag           String?
+  lastModified   String?
+  health         LinkHealth     @default(UNVERIFIED)
+  sourcePageId   String         @db.Uuid
+  sourcePage     SourcePage     @relation(fields: [sourcePageId], references: [id])
+
+  @@unique([documentId, source, url, revisionKey])
+  @@index([documentId, firstSeenAt])
+  @@index([firstSeenAt(sort: Desc), id(sort: Desc)], map: "DocumentVersion_registry_history_idx")
+  @@index([documentId, source, url, lastObservedAt(sort: Desc), id(sort: Desc)], map: "DocumentVersion_document_link_observed_idx")
+  @@index([sourcePageId])
+}
+
+model DocumentScheme {
+  documentId String   @db.Uuid
+  schemeId   String   @db.Uuid
+  document   Document @relation(fields: [documentId], references: [id])
+  scheme     Scheme   @relation(fields: [schemeId], references: [id])
+  evidence   String
+
+  @@id([documentId, schemeId])
+  @@index([schemeId])
+}
+
+model ReviewItem {
+  id          String    @id @default(uuid()) @db.Uuid
+  fingerprint String    @unique
+  payload     Json
+  reason      String
+  createdAt   DateTime  @default(now())
+  resolvedAt  DateTime?
+}
+
+model ChangeLog {
+  seq BigInt @id @default(autoincrement())
+  kind String
+  entityId String
+  data Json
+  changedAt DateTime @default(now())
+  @@index([changedAt, seq])
+}
+model JobRun {
+  id String @id @default(uuid()) @db.Uuid
+  name String
+  dedupeKey String? @unique
+  status String @default("QUEUED")
+  attempts Int @default(0)
+  found Int @default(0)
+  failed Int @default(0)
+  error String?
+  durationMs Int?
+  createdAt DateTime @default(now())
+  dueAt DateTime @default(now())
+  startedAt DateTime?
+  heartbeatAt DateTime?
+  finishedAt DateTime?
+  @@index([status, dueAt])
+  @@index([status, heartbeatAt])
+}
+model ApiClient {
+  id String @id @default(uuid()) @db.Uuid
+  name String @unique
+  scope String
+  rateLimit Int
+  keys ApiKey[]
+  rateWindows ClientRateWindow[]
+}
+model ApiKey {
+  id String @id @default(uuid()) @db.Uuid
+  prefix String @unique
+  hash String
+  clientId String @db.Uuid
+  client ApiClient @relation(fields: [clientId], references: [id])
+  expiresAt DateTime?
+  revokedAt DateTime?
+  @@index([clientId])
+}
+model AuditLog {
+  id String @id @default(uuid()) @db.Uuid
+  actor String
+  action String
+  target String
+  createdAt DateTime @default(now())
+}
+model ClientRateWindow {
+  clientId String   @db.Uuid
+  client   ApiClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  windowStart DateTime @db.Timestamptz(6)
+  count Int
+  @@id([clientId, windowStart])
+  @@index([windowStart])
+}
