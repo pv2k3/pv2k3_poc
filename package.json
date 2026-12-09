@@ -9,6 +9,7 @@
     "db:generate": "prisma generate",
     "setup": "prisma migrate deploy && npm run seed",
     "test:integration": "node --env-file-if-exists=.env --test --test-concurrency=1 tests/integration/*.test.mjs",
+    "create-user": "node --env-file-if-exists=.env scripts/create-user.ts",
     "create-admin": "node --env-file-if-exists=.env scripts/create-admin.ts",
     "start": "node --env-file-if-exists=.env src/server.ts",
     "worker": "node --env-file-if-exists=.env src/jobs/scheduler.ts",

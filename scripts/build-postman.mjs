@@ -85,6 +85,24 @@ const service = folder("0 Service and environment",
         if (dev) { pm.expect(pm.response.code).to.eql(201); pm.expect(pm.response.json().token).to.match(/^mfk_/); }
         else { pm.expect([401, 404]).to.include(pm.response.code); pm.expect(pm.response.text()).to.not.include("mfk_"); }
       });` }),
+  request("Login with a wrong password is rejected", "POST", "/v1/auth/login", { auth: "none", body: { email: "nobody@example.com", password: "wrong-password", role: "user" }, tests: status(401) + `
+      pm.test("No token is issued", () => pm.expect(pm.response.text()).to.not.include("mfk_"));` }),
+  request("Login as user (email and password)", "POST", "/v1/auth/login", { auth: "none",
+    body: { email: "{{userEmail}}", password: "{{userPassword}}", role: "user" }, tests: `
+      pm.test("Issues a one-hour read token, or skip when userEmail is not set", () => {
+        if (!pm.environment.get("userEmail")) return;
+        pm.expect(pm.response.code).to.eql(200);
+        pm.expect(pm.response.json().token).to.match(/^mfk_/);
+        pm.environment.set("readToken", pm.response.json().token);
+      });` }),
+  request("Login as admin (email and password)", "POST", "/v1/auth/login", { auth: "none",
+    body: { email: "{{adminEmail}}", password: "{{adminPassword}}", role: "admin" }, tests: `
+      pm.test("Issues a one-hour admin token, or skip when adminEmail is not set", () => {
+        if (!pm.environment.get("adminEmail")) return;
+        pm.expect(pm.response.code).to.eql(200);
+        pm.expect(pm.response.json().token).to.match(/^mfk_/);
+        pm.environment.set("adminToken", pm.response.json().token);
+      });` }),
   request("Swagger page", "GET", "/swagger/", { auth: "none", tests: `
       const on = pm.environment.get("deployment") === "development" || pm.environment.get("docsEnabled") === "true";
       pm.test(on ? "Documentation page is served" : "Documentation page is off", () => pm.expect(pm.response.code).to.eql(on ? 200 : 404));` }),
@@ -390,6 +408,10 @@ const environment = {
     ["baseUrl", "http://127.0.0.1:3000", "default", "API address, no trailing slash. For a deployment use its public address."],
     ["readToken", "", "secret", "A read key (create one with POST /v1/admin/clients, or the demo token in development)."],
     ["adminToken", "", "secret", "An admin key from scripts/create-admin.ts."],
+    ["userEmail", "", "default", "Email of a user created with scripts/create-user.ts (role user). Used by the login request."],
+    ["userPassword", "", "secret", "Password of that user."],
+    ["adminEmail", "", "default", "Email of an admin user created with scripts/create-user.ts (role admin)."],
+    ["adminPassword", "", "secret", "Password of that admin user."],
     ["deployment", "development", "default", "development or production: decides what the demo-token and documentation checks expect."],
     ["docsEnabled", "false", "default", "true when the server runs with ENABLE_DOCS=true."],
     ["searchTerm", "Axis", "default", "A name that exists in the registry; every seeded database contains Axis schemes."],

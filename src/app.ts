@@ -5,7 +5,8 @@ import { getAbsoluteFSPath } from "swagger-ui-dist";
 import { z } from "zod";
 import { db, registryWrite, change } from "./config/database.ts";
 import { redis } from "./config/redis.ts";
-import { authenticate, HttpError, issueKey, requireAdmin } from "./modules/auth/auth.service.ts";
+import { authenticate, blocked, HttpError, issueKey, noteFailure, requireAdmin } from "./modules/auth/auth.service.ts";
+import { createUser, login } from "./modules/auth/users.ts";
 import { jobs } from "./jobs/worker.ts";
 import { nextSchemeStatus } from "./modules/scheme/scheme.lifecycle.ts";
 
@@ -124,6 +125,20 @@ if (demo) {
     res.status(201).json({ token, expiresAt });
   });
 }
+// The one route that needs no bearer key: it exchanges an email and password for a one-hour key.
+api.post("/auth/login", async (req, res) => {
+  if (!req.is("application/json")) throw new HttpError(415, "Content-Type must be application/json");
+  const address = req.ip || "unknown";
+  if (blocked(address)) { res.set("Retry-After", "60"); throw new HttpError(429, "Too many failed attempts"); }
+  const body = z.object({ email: z.string().trim().email().max(254), password: z.string().min(1).max(200),
+    role: z.enum(["user", "admin"]) }).parse(req.body);
+  try {
+    res.json(await login(body.email, body.password, body.role));
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 401) noteFailure(address);
+    throw error;
+  }
+});
 api.use(authenticate);
 
 const searchCache = new Map<string, { expires: number; rows: Promise<any[]> }>();
@@ -618,6 +633,13 @@ api.post("/admin/clients", async (req, res) => {
     return { client, ...await issueKey(tx, client.id) };
   });
   res.status(201).json(result);
+});
+api.post("/admin/users", async (req, res) => {
+  const body = z.object({ email: z.string().trim().email().max(254), password: z.string().min(10).max(200),
+    role: z.enum(["user", "admin"]) }).parse(req.body);
+  const user = await createUser(body.email, body.password, body.role);
+  await db.auditLog.create({ data: { actor: (req as any).client.id, action: "create_user", target: user.id } });
+  res.status(201).json({ id: user.id, email: user.email, role: user.role });
 });
 api.post("/admin/keys/:id/:action", async (req, res) => {
   const id = uuid.parse(req.params.id);

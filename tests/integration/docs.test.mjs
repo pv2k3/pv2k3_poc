@@ -51,3 +51,17 @@ test("development demo mode still issues a read-only demo token", async () => {
     assert.match((await response.json()).token, /^mfk_/);
   } finally { api.stop(); }
 });
+
+test("login is the only route that works without a key, and it validates its input", async () => {
+  const api = await startApi({ APP_ENV: "production" });
+  try {
+    const post = body => fetch(api.url + "/v1/auth/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal((await post({ email: "not-an-email", password: "x", role: "user" })).status, 400);
+    assert.equal((await post({ email: "a@example.com", password: "x", role: "owner" })).status, 400);
+    assert.equal((await fetch(api.url + "/v1/auth/login", { method: "POST", headers: { "content-type": "text/plain" }, body: "x" })).status, 415);
+    for (const path of ["/v1/amcs", "/v1/schemes/search?q=axis", "/v1/admin/job-runs", "/v1/status"]) {
+      assert.equal((await fetch(api.url + path)).status, 401, path + " needs a key");
+    }
+    assert.equal((await fetch(api.url + "/v1/admin/users", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status, 401);
+  } finally { api.stop(); }
+});

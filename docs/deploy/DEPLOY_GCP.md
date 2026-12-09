@@ -232,6 +232,7 @@ Shorten the long command with an alias on the VM:
 ```sh
 alias dc='docker compose -f compose.yaml -f compose.prod.yaml -f compose.gcp.yaml -f compose.proxy.yaml'
 dc exec -T api node scripts/create-admin.ts       # prints the admin token once
+dc exec -T api node scripts/create-user.ts you@example.com "a-long-password" admin   # or role user; then log in with POST /v1/auth/login
 ```
 
 Store the admin token in Secret Manager or a password manager. Then, from anywhere:

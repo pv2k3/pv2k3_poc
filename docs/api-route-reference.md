@@ -20,6 +20,7 @@ Start Docker, check readiness, then issue a demo token before testing read route
 | `/swagger` or `/swagger/` | `GET` | None | 302 to /swagger/ from /swagger; 200 HTML at /swagger/ | None | None | Local demo | Opens the interactive Swagger interface for manual API calls. |
 | `/openapi.json` | `GET` | None | 200 OpenAPI JSON | None | None | Local demo | Serves the API contract used by Swagger, including available operations and parameters. |
 | `/v1/auth/demo-token` | `POST` | JSON {} | 201 {token, expiresAt}; 415 for non-JSON content type | None | JSON | Local demo | Issues a read-only bearer token that expires in one hour. Use it to authorize read requests. |
+| `/v1/auth/login` | `POST` | JSON {email, password, role: user or admin} | 200 {token, expiresAt, role}; 400 invalid body; 401 wrong email, password or role; 415 non-JSON; 429 too many failures | None | JSON | Public | Exchanges an email and password for a one-hour bearer token. `user` gives read access, `admin` also opens the admin routes. An admin may request `user`; a user cannot request `admin`. |
 
 Common errors use `application/problem+json`. Typical statuses are `400` for invalid input, `401` for missing or invalid auth, `403` for missing admin scope, `404` for a missing item, `409` for a state conflict, and `429` for a quota limit. A `429` can include `Retry-After`.
 
@@ -52,6 +53,7 @@ Use a local admin token. Send live scraper requests individually. A `202` confir
 | `/v1/admin/jobs/{name}/run` | `POST` | Empty body | 202 job-run record with id and status; 409 when live AMFI is disabled | Path: name = registered job, for example lifecycle or ppfas-factsheets. | Bearer | Admin | Queues one configured scraper or maintenance job. The worker executes it asynchronously. |
 | `/v1/admin/job-runs` | `GET` | None | 200 {items} with run ID, status, attempts, found and failed counts | Optional query: limit. | Bearer | Admin | Find the run ID from a trigger response and check whether it is queued, running, succeeded, partial or failed. |
 | `/v1/admin/job-metrics` | `GET` | None | 200 {windowDays: 7, items} with grouped runs, latest success, duration and counts | None | Bearer | Admin | Summarizes worker outcomes by source or job over the last seven days. |
+| `/v1/admin/users` | `POST` | email, password (10 or more characters), role: user or admin | 201 {id, email, role}; 409 if the email exists | None | Bearer + JSON | Admin | Creates an account that can log in with `/v1/auth/login`. |
 | `/v1/admin/reviews` | `GET` | None | 200 {items} with open review records | Optional query: limit. | Bearer | Admin | Find uncertain matches, coverage gaps or broken links that need a human decision. |
 | `/v1/admin/reviews/{id}` | `POST` | decision: dismiss or link. Link also requires documentId, schemeId and evidenceUrl. | 204, empty body; 404 if the review is already resolved or missing | Path: id = review UUID. | Bearer + JSON | Admin | Dismiss a reviewed item or link a verified document to a scheme from the same AMC. Either decision resolves the review. |
 

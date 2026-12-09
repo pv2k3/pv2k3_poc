@@ -25,7 +25,7 @@ export class HttpError extends Error {
 // Failed attempts per source address. Bad tokens cost a database lookup, so a flood is cut off before it.
 const failures = new Map<string, { count: number; until: number }>();
 const failureLimit = 30;
-function noteFailure(address: string) {
+export function noteFailure(address: string) {
   const now = Date.now();
   const entry = failures.get(address);
   if (!entry || entry.until <= now) {
@@ -33,7 +33,7 @@ function noteFailure(address: string) {
     failures.set(address, { count: 1, until: now + 60000 });
   } else entry.count++;
 }
-function blocked(address: string) {
+export function blocked(address: string) {
   const entry = failures.get(address);
   return !!entry && entry.until > Date.now() && entry.count > failureLimit;
 }

@@ -8,7 +8,7 @@
       "rationale": "PostgreSQL keeps durable job state, deduplication and coordination together for this single-job worker. Redis provides a short-lived shared search cache. Cache downtime falls back to the process cache and PostgreSQL.",
       "operationalBehavior": "Admin triggers enqueue work. Job runs and metrics expose status, attempts, duration and outcomes. Client reads serve stored registry data independently of upstream availability."
     },
-    "description": "Search mutual-fund schemes and read the official document links stored by the scheduled worker.\n\n**Authentication.** Every `/v1` route needs `Authorization: Bearer <key>`. Keys come from `POST /v1/admin/clients` (README) and are shown once. Read keys use the read routes; admin keys also use `/v1/admin/*`.\n\n**Trying it here.** In local development `POST /v1/auth/demo-token` returns a one-hour read token (paste it into Authorize without the word Bearer). On a deployed server that route does not exist; use a key from the admin API. This documentation page is served only in development or when the server sets `ENABLE_DOCS=true`.\n\n**Reading.** Start with `GET /v1/schemes/search`, then open a scheme or its document history. `GET /v1/plans/lookup` resolves an ISIN or AMFI code, `GET /v1/amcs` lists AMCs with their latest factsheets, `GET /v1/documents` browses every stored version, `GET /v1/changes` supports incremental sync and `GET /v1/status` shows whether each ingestion job is fresh. Links the publisher forbids us to fetch carry `linkOnly: true` and stay `UNVERIFIED`. Broken links have `url: null`.\n\n**Limits.** Each client has a per-minute quota (`429` with `Retry-After`). Repeated failed authentication from one address is also limited (`429`). Admin writes that wait too long behind an ingestion run return `503` with `Retry-After`. Any control character (NUL) in a request returns `400`.\n\n**Admin.** Job triggers enqueue background work and return `202` (or `200` with the existing run when an identical job is already queued); inspect job runs for the outcome. The admin API can add AMCs and schemes, record aliases, merge duplicates, change a client's scope or rate limit, and rotate or revoke keys."
+    "description": "Search mutual-fund schemes and read the official document links stored by the scheduled worker.\n\n**Authentication.** Every `/v1` route needs `Authorization: Bearer <key>`. Keys come from `POST /v1/admin/clients` (README) and are shown once. Read keys use the read routes; admin keys also use `/v1/admin/*`.\n\n**Logging in.** `POST /v1/auth/login` with an email, password and role (`user` or `admin`) returns a one-hour token. Paste it into Authorize without the word Bearer.\n\n**Trying it here.** In local development `POST /v1/auth/demo-token` returns a one-hour read token (paste it into Authorize without the word Bearer). On a deployed server that route does not exist; use a key from the admin API. This documentation page is served only in development or when the server sets `ENABLE_DOCS=true`.\n\n**Reading.** Start with `GET /v1/schemes/search`, then open a scheme or its document history. `GET /v1/plans/lookup` resolves an ISIN or AMFI code, `GET /v1/amcs` lists AMCs with their latest factsheets, `GET /v1/documents` browses every stored version, `GET /v1/changes` supports incremental sync and `GET /v1/status` shows whether each ingestion job is fresh. Links the publisher forbids us to fetch carry `linkOnly: true` and stay `UNVERIFIED`. Broken links have `url: null`.\n\n**Limits.** Each client has a per-minute quota (`429` with `Retry-After`). Repeated failed authentication from one address is also limited (`429`). Admin writes that wait too long behind an ingestion run return `503` with `Retry-After`. Any control character (NUL) in a request returns `400`.\n\n**Admin.** Job triggers enqueue background work and return `202` (or `200` with the existing run when an identical job is already queued); inspect job runs for the outcome. The admin API can add AMCs and schemes, record aliases, merge duplicates, change a client's scope or rate limit, and rotate or revoke keys."
   },
   "servers": [
     {
@@ -237,6 +237,182 @@
     }
   },
   "paths": {
+    "/v1/auth/login": {
+      "post": {
+        "summary": "Log in with email and password to get a one-hour bearer token",
+        "description": "The only /v1 route that needs no key. Send the role you want: `user` gives a read token, `admin` also opens /v1/admin/*. An admin may ask for `user`; a user cannot ask for `admin`. Any mismatch returns the same 401 as a wrong password. Repeated failures from one address return 429. Create accounts with scripts/create-user.ts or POST /v1/admin/users.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "email",
+                  "password",
+                  "role"
+                ],
+                "properties": {
+                  "email": {
+                    "type": "string",
+                    "format": "email"
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "user",
+                      "admin"
+                    ]
+                  }
+                }
+              },
+              "example": {
+                "email": "you@example.com",
+                "password": "your-password",
+                "role": "user"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "token",
+                    "expiresAt",
+                    "role"
+                  ],
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    },
+                    "expiresAt": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "role": {
+                      "type": "string",
+                      "enum": [
+                        "user",
+                        "admin"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body"
+          },
+          "401": {
+            "description": "Email, password or role is not valid"
+          },
+          "415": {
+            "description": "JSON content type required"
+          },
+          "429": {
+            "description": "Too many failed attempts"
+          }
+        },
+        "tags": [
+          "Service"
+        ],
+        "operationId": "postAuthLogin"
+      }
+    },
+    "/v1/admin/users": {
+      "post": {
+        "summary": "Create a login user (admin only)",
+        "description": "Creates an account that can log in with POST /v1/auth/login. Password must be at least 10 characters.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "email",
+                  "password",
+                  "role"
+                ],
+                "properties": {
+                  "email": {
+                    "type": "string",
+                    "format": "email"
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 10
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "user",
+                      "admin"
+                    ]
+                  }
+                }
+              },
+              "example": {
+                "email": "tester@example.com",
+                "password": "a-long-password",
+                "role": "user"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "User created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "email": {
+                      "type": "string"
+                    },
+                    "role": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body"
+          },
+          "401": {
+            "description": "Missing or invalid key"
+          },
+          "403": {
+            "description": "Admin scope required"
+          },
+          "409": {
+            "description": "Email already exists"
+          }
+        },
+        "tags": [
+          "Admin"
+        ],
+        "operationId": "postAdminUsers"
+      }
+    },
     "/v1/auth/demo-token": {
       "post": {
         "summary": "Create a one-hour read token for local Swagger testing",

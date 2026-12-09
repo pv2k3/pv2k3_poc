@@ -267,6 +267,16 @@ model ApiClient {
   rateLimit Int
   keys ApiKey[]
   rateWindows ClientRateWindow[]
+  user LoginUser?
+}
+model LoginUser {
+  id String @id @default(uuid()) @db.Uuid
+  email String @unique
+  passwordHash String
+  role String
+  clientId String @unique @db.Uuid
+  client ApiClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
 }
 model ApiKey {
   id String @id @default(uuid()) @db.Uuid
